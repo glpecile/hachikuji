@@ -42,7 +42,8 @@ HACHIKUJI_BIN='/Users/you/.local/bin/hachikuji' source '/Users/you/.local/share/
 
 The helper starts on the first key, not in `.zshrc`.
 
-### Nushell
+<details>
+<summary><strong>Nushell</strong></summary>
 
 In nushell, hachikuji supplies the items and nushell's own completion menu shows them. Nushell calls hachikuji on Tab for external commands (`git`, `docker`, `make`). Nushell's own commands keep their own completions. Save the config in an autoload folder. Save it again after an update:
 
@@ -61,6 +62,8 @@ $env.config.menus ++= [{name: completion_menu, only_buffer_difference: false, ma
 
 Each Tab starts the binary once (about 4 ms). Generators run in that call, and there is no cache between calls.
 Completion uses literal words; Nushell expressions such as `$"..."` are not evaluated.
+
+</details>
 
 ### Update
 
