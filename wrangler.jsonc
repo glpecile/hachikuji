@@ -1,0 +1,10 @@
+// The project site: site/ served as static assets, no script and no build
+// step. `bunx wrangler deploy` publishes it. The custom domain gets its DNS
+// record and certificate from Cloudflare on deploy.
+{
+  "name": "hachikuji",
+  "compatibility_date": "2026-07-20",
+  "assets": { "directory": "./site" },
+  "routes": [{ "pattern": "hachikuji.glpecile.xyz", "custom_domain": true }],
+  "workers_dev": false
+}
