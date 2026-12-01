@@ -5,7 +5,7 @@
 <p align="center">An IDE-style completion popup for zsh that uses almost no memory.</p>
 
 <p align="center">
-  <a href="https://glpecile.github.io/hachikuji">Website</a> ·
+  <a href="https://hachikuji.glpecile.xyz">Website</a> ·
   <a href="#install">Install</a> ·
   <a href="docs/MIGRATION.md">Move from Fig, Kiro CLI or inshellisense</a>
 </p>
@@ -217,6 +217,8 @@ git clone https://github.com/glpecile/hachikuji && cd hachikuji && make install
 ```
 
 `make test` runs every check in the table below; `make unit` runs only `cargo test`. To publish a version, follow [docs/RELEASING.md](docs/RELEASING.md).
+
+The website is `site/`, plain static HTML. `bunx wrangler deploy` publishes it to [hachikuji.glpecile.xyz](https://hachikuji.glpecile.xyz) (see `wrangler.jsonc`). A push does not deploy it.
 
 ## Tests
 
