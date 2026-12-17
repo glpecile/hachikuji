@@ -1,9 +1,10 @@
-# Publishes site/ to GitHub Pages on each push to main that changes it.
+# The site moved to https://hachikuji.glpecile.xyz (see wrangler.jsonc). GitHub
+# Pages only redirects the old address, which past releases and old links use.
 name: pages
 on:
   push:
     branches: [main]
-    paths: [site/**, .github/workflows/pages.yml]
+    paths: [.github/workflows/pages.yml]
   workflow_dispatch:
 permissions:
   contents: read
@@ -19,10 +20,14 @@ jobs:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
-      - uses: actions/checkout@v4
+      - run: |
+          mkdir redirect
+          page='<!doctype html><meta charset="utf-8"><title>hachikuji</title><link rel="canonical" href="https://hachikuji.glpecile.xyz/"><meta http-equiv="refresh" content="0; url=https://hachikuji.glpecile.xyz/"><a href="https://hachikuji.glpecile.xyz/">hachikuji.glpecile.xyz</a>'
+          echo "$page" > redirect/index.html
+          echo "$page" > redirect/404.html
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: site
+          path: redirect
       - id: deploy
         uses: actions/deploy-pages@v4
