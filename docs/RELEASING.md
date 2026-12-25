@@ -70,5 +70,5 @@ So the docs give only that command. `brew tap glpecile/tap` followed by `brew in
 
 ### Limits
 
-- macOS only. The formula has no Linux URL, so Homebrew on Linux cannot install it. Linux users use the script.
+- macOS only: `depends_on :macos`. The default URL stays outside `on_macos`, because Homebrew loads each trusted formula for every system when it adds a tap. Linux users use the script.
 - `hachikuji update` does not update a Homebrew install. It sees `Cellar` in the binary's real path and prints `brew upgrade hachikuji`, because files that change outside Homebrew break `brew upgrade` and `brew uninstall`.
