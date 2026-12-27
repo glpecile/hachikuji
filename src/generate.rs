@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::os::unix::io::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -16,7 +17,7 @@ pub const TIMEOUT: Duration = Duration::from_millis(200);
 /// Results older than this are still served, but a refresh runs in the background.
 pub const TTL: Duration = Duration::from_secs(5);
 const MAX_KEYS: usize = 32;
-const MAX_ITEMS: usize = 1000;
+const MAX_ITEMS: usize = 10_000;
 const MAX_OUTPUT: usize = 1 << 20;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -95,14 +96,16 @@ impl Cache {
     pub fn has(&self, key: &str) -> bool {
         self.map.contains_key(key)
     }
-    pub fn put(&mut self, key: String, v: Vec<String>) {
+    /// `None` is a failed run: the last good result stays.
+    pub fn put(&mut self, key: String, v: Option<Vec<String>>) {
+        let v = v.map(Arc::new).or_else(|| self.map.get(&key).map(|x| x.0.clone())).unwrap_or_default();
         if self.map.len() >= MAX_KEYS && !self.map.contains_key(&key) {
             let oldest = self.map.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| k.clone());
             if let Some(k) = oldest {
                 self.map.remove(&k);
             }
         }
-        self.map.insert(key, (Arc::new(v), Instant::now()));
+        self.map.insert(key, (v, Instant::now()));
     }
     #[cfg(test)]
     pub fn len(&self) -> usize {
@@ -111,30 +114,31 @@ impl Cache {
 }
 
 /// Runs the generator. Blocks for at most TIMEOUT (except PATH scanning, which runs no command).
-pub fn run(r: &Req) -> Vec<String> {
-    let lines = |out: Option<Vec<u8>>, split: &str| -> Vec<String> {
-        let s = String::from_utf8_lossy(&out.unwrap_or_default()).into_owned();
+/// None when the command timed out or did not start.
+pub fn run(r: &Req) -> Option<Vec<String>> {
+    let lines = |out: Option<Vec<u8>>, split: &str| -> Option<Vec<String>> {
+        let s = String::from_utf8_lossy(&out?).into_owned();
         let sep = if split.is_empty() { "\n" } else { split };
-        s.split(sep).map(|x| x.trim()).filter(|x| !x.is_empty()).take(MAX_ITEMS).map(String::from).collect()
+        s.split(sep).map(|x| x.trim()).filter(|x| !x.is_empty()).take(MAX_ITEMS).map(String::from).collect::<Vec<_>>().into()
     };
     let git = |args: &[&str]| {
         let mut c = Command::new("git");
         c.arg("--no-optional-locks").args(args).env("GIT_OPTIONAL_LOCKS", "0");
         lines(output(c, &r.pwd), "\n")
     };
-    match &r.kind {
+    Some(match &r.kind {
         Kind::Builtin(builtin::GIT_BRANCHES) => {
-            let refs = git(&["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes"]);
+            let refs = git(&["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes"])?;
             refs.iter()
                 .filter(|r| !r.ends_with("/HEAD"))
                 .filter_map(|r| r.strip_prefix("refs/heads/").or_else(|| r.strip_prefix("refs/remotes/")))
                 .map(String::from)
                 .collect()
         }
-        Kind::Builtin(builtin::GIT_REMOTES) => git(&["remote"]),
-        Kind::Builtin(builtin::GIT_TAGS) => git(&["tag", "--sort=-creatordate"]),
+        Kind::Builtin(builtin::GIT_REMOTES) => git(&["remote"])?,
+        Kind::Builtin(builtin::GIT_TAGS) => git(&["tag", "--sort=-creatordate"])?,
         Kind::Builtin(builtin::GIT_CHANGED) => {
-            git(&["status", "--short", "--untracked-files=normal"]).iter().filter_map(|l| changed_path(l)).collect()
+            git(&["status", "--short", "--untracked-files=normal"])?.iter().filter_map(|l| changed_path(l)).collect()
         }
         Kind::Builtin(builtin::EXECUTABLES) => executables(),
         Kind::Builtin(builtin::NPM_SCRIPTS) => npm_scripts(Path::new(&r.pwd)),
@@ -148,7 +152,7 @@ pub fn run(r: &Req) -> Vec<String> {
             let mut c = Command::new("zoxide");
             c.args(["query", "--list"]);
             let home = std::env::var("HOME").unwrap_or_default();
-            lines(output(c, "/"), "\n")
+            lines(output(c, "/"), "\n")?
                 .into_iter()
                 .map(|p| match p.strip_prefix(&home) {
                     Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => format!("~{rest}"),
@@ -160,15 +164,15 @@ pub fn run(r: &Req) -> Vec<String> {
         Kind::Argv(a) if !a.is_empty() => {
             let mut c = Command::new(&a[0]);
             c.args(&a[1..]);
-            lines(output(c, &r.pwd), &r.split)
+            lines(output(c, &r.pwd), &r.split)?
         }
         Kind::Argv(_) => vec![],
         Kind::Shell(s) => {
             let mut c = Command::new("/bin/sh");
             c.arg("-c").arg(s);
-            lines(output(c, &r.pwd), &r.split)
+            lines(output(c, &r.pwd), &r.split)?
         }
-    }
+    })
 }
 
 /// One line of `git status --short`: "XY path", "R  old -> new", or a quoted path. Paths are
@@ -262,7 +266,8 @@ fn output(mut c: Command, pwd: &str) -> Option<Vec<u8>> {
     c.current_dir(if pwd.is_empty() { "/" } else { pwd })
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .process_group(0);
     let mut child = c.spawn().ok()?;
     let mut out = child.stdout.take()?;
     unsafe {
@@ -288,7 +293,8 @@ fn output(mut c: Command, pwd: &str) -> Option<Vec<u8>> {
             return Some(buf);
         }
         if Instant::now() > deadline {
-            let _ = child.kill();
+            // The whole group: `sleep 9 | cat` runs under /bin/sh.
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
             let _ = child.wait();
             return None;
         }
@@ -303,17 +309,22 @@ mod tests {
     #[test]
     fn script_runs_in_pwd_and_splits() {
         let r = Req::new(Kind::Shell("printf 'a,b,,c'".into()), ",", "/");
-        assert_eq!(run(&r), ["a", "b", "c"]);
+        assert_eq!(run(&r).unwrap(), ["a", "b", "c"]);
         let r = Req::new(Kind::Argv(vec!["pwd".into()]), "\n", "/tmp");
-        assert!(run(&r)[0].ends_with("tmp"));
+        assert!(run(&r).unwrap()[0].ends_with("tmp"));
     }
 
     #[test]
     fn timeout_kills_slow_commands() {
         let t = Instant::now();
-        let r = Req::new(Kind::Shell("sleep 5".into()), "\n", "/");
-        assert!(run(&r).is_empty());
+        let pid = std::env::temp_dir().join(format!("hk-pid-{}", std::process::id()));
+        let r = Req::new(Kind::Shell(format!("sleep 5 & echo $! > '{}'; wait", pid.display())), "\n", "/");
+        assert_eq!(run(&r), None);
         assert!(t.elapsed() < Duration::from_secs(1));
+        let child: i32 = std::fs::read_to_string(&pid).unwrap().trim().parse().unwrap();
+        std::fs::remove_file(&pid).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_ne!(unsafe { libc::kill(child, 0) }, 0, "a child of the shell still runs");
     }
 
     #[test]
@@ -337,9 +348,17 @@ mod tests {
     fn cache_is_capped() {
         let mut c = Cache::default();
         for i in 0..100 {
-            c.put(format!("k{i}"), vec![]);
+            c.put(format!("k{i}"), Some(vec![]));
         }
         assert_eq!(c.len(), MAX_KEYS);
         assert!(matches!(c.get("k99"), Hit::Fresh(_)));
+    }
+
+    #[test]
+    fn a_failed_run_keeps_the_last_result() {
+        let mut c = Cache::default();
+        c.put("k".into(), Some(vec!["main".into()]));
+        c.put("k".into(), None);
+        assert!(matches!(c.get("k"), Hit::Fresh(v) if *v == ["main"]));
     }
 }
