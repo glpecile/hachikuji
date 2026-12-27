@@ -372,6 +372,58 @@ T send-keys C-u 'cat > a'
 sleep 0.5
 [[ ! -e $evil/PWNED ]] && kill -0 $(helper) 2>/dev/null; check 'a crafted file name runs no command' $?
 
+# 31. a slow result for an old line does not open the popup on an empty line
+mkdir -p $work/slow; print -r -- '#!/bin/sh
+sleep 0.15; exec /usr/bin/git "$@"' > $work/slow/git; chmod +x $work/slow/git
+start 90 24 "path=($work/slow \$path)"
+T send-keys 'git checkout '
+sleep 0.05
+T send-keys C-u
+sleep 0.6
+! has $top; check 'a late result does not open the popup on an empty line' $?
+
+# 32. type-ahead during a long command: the helper lives on, and the popup opens
+start
+T send-keys 'git '
+waitfor "$top*status"
+hp=$(helper)
+T send-keys C-u 'sleep 1.5' Enter
+sleep 0.3
+T send-keys 'git ch'
+waitfor "$top*checkout"
+has "$top*checkout" && kill -0 $hp 2>/dev/null; check 'type-ahead after a long command keeps the helper' $?
+
+# 33. Tab inside a word replaces the rest of the word
+start
+T send-keys 'git status'
+waitfor "$top*status"
+T send-keys Left Left Left
+waitfor "$top*status"
+sleep 0.3
+T send-keys Tab
+sleep 0.3
+T send-keys 'X'
+waitfor '❯ git status X'
+has '❯ git status X' && ! has 'Xtus'; check 'Tab inside a word leaves no tail' $?
+
+# 34. a widget that reads $WIDGET works on a popup key
+start 90 24 "autoload -Uz history-search-end; zle -N history-beginning-search-backward-end history-search-end; bindkey '^[[A' history-beginning-search-backward-end; bindkey '^[OA' history-beginning-search-backward-end"
+T send-keys 'echo h'
+sleep 0.3
+T send-keys Escape
+sleep 0.6
+T send-keys Up
+waitfor '❯ echo hello world'
+has '❯ echo hello world' && ! has 'No such widget'; check 'history-search-end works on Up' $?
+
+# 35. a macro (bindkey -s) on a popup key still types its text
+start 90 24 "bindkey -s '^N' 'echo macro'; bindkey -s '^P' 'solo'"
+T send-keys C-n
+waitfor '❯ echo macro'; r1=$?
+T send-keys C-u C-p
+waitfor '❯ solo'; r2=$?
+(( r1 == 0 && r2 == 0 )); check "bindkey -s macros keep their keys ($r1 $r2)" $?
+
 # 36. a folder added to PATH gives its commands
 mkdir -p $work/newbin; print '#!/bin/sh' > $work/newbin/zqtool; chmod +x $work/newbin/zqtool
 start
