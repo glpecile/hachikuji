@@ -58,7 +58,8 @@ pub fn respond(e: &Engine, s: &Shared, r: &Request, out: &mut Vec<u8>) -> Vec<ge
     let popup = render::render(&res.cands, r.sel, r.cols, r.lines, &e.cfg);
     out.clear();
     let mut f = |x: &str| {
-        out.extend_from_slice(x.as_bytes());
+        // Without the protocol separators that a file name can hold.
+        out.extend(x.bytes().filter(|b| !matches!(b, 0x1e | 0x1f)));
         out.push(0x1f);
     };
     f(VERSION);
@@ -94,7 +95,15 @@ fn field(r: &mut impl BufRead, buf: &mut Vec<u8>) -> Option<String> {
     }
 }
 
-pub fn parse_request(r: &mut impl BufRead, buf: &mut Vec<u8>) -> Option<Result<Request, String>> {
+#[derive(Debug, PartialEq)]
+pub enum Msg {
+    Query(Request),
+    Aliases(String),
+    /// The shell's PATH changed.
+    Path(String),
+}
+
+pub fn parse_request(r: &mut impl BufRead, buf: &mut Vec<u8>) -> Option<Msg> {
     if field(r, buf)? != VERSION {
         return None; // another protocol version: exit, the shell restarts a matching helper
     }
@@ -103,7 +112,7 @@ pub fn parse_request(r: &mut impl BufRead, buf: &mut Vec<u8>) -> Option<Result<R
             let mut n = || field(r, buf);
             let (seq, cursor, pwd, cols, lines, sel) = (n()?, n()?, n()?, n()?, n()?, n()?);
             let buffer = n()?;
-            Some(Ok(Request {
+            Some(Msg::Query(Request {
                 seq: seq.parse().unwrap_or(0),
                 cursor: cursor.parse().unwrap_or(0),
                 pwd,
@@ -113,12 +122,14 @@ pub fn parse_request(r: &mut impl BufRead, buf: &mut Vec<u8>) -> Option<Result<R
                 buffer,
             }))
         }
-        "a" => Some(Err(field(r, buf)?)),
+        "a" => Some(Msg::Aliases(field(r, buf)?)),
+        "p" => Some(Msg::Path(field(r, buf)?)),
         _ => None,
     }
 }
 
-pub fn index_path() -> Option<PathBuf> {
+/// Where the index can be, best first.
+fn index_paths() -> Vec<PathBuf> {
     let home = std::env::var("HOME").unwrap_or_default();
     let exe = std::env::current_exe().ok();
     let dir = exe.as_ref().and_then(|e| e.parent());
@@ -131,11 +142,11 @@ pub fn index_path() -> Option<PathBuf> {
         c.push(d.parent().unwrap_or(d).join("share/hachikuji/specs.idx"));
         c.push(d.join("specs.idx"));
     }
-    c.into_iter().find(|p| p.is_file())
+    c
 }
 
 pub fn load_index() -> Index {
-    index_path().and_then(|p| Index::open(&p).ok()).unwrap_or_else(Index::empty)
+    index_paths().iter().find_map(|p| Index::open(p).ok()).unwrap_or_else(Index::empty)
 }
 
 /// Leaves the terminal's session and process groups: Ctrl-C never reaches the helper, and
@@ -235,8 +246,14 @@ pub fn serve(dir: &Path) -> io::Result<()> {
     loop {
         match parse_request(&mut rd, &mut buf) {
             None => return Ok(()), // EOF: the shell is gone
-            Some(Err(aliases)) => sh.lock().unwrap().aliases = tokenize::parse_aliases(&aliases),
-            Some(Ok(req)) => {
+            Some(Msg::Aliases(a)) => sh.lock().unwrap().aliases = tokenize::parse_aliases(&a),
+            Some(Msg::Path(p)) => {
+                let mut s = sh.lock().unwrap();
+                // SAFETY: every other thread reads the environment through std, which locks it.
+                unsafe { std::env::set_var("PATH", p) };
+                s.cache = Cache::default();
+            }
+            Some(Msg::Query(req)) => {
                 let mut s = sh.lock().unwrap();
                 let missing = respond(&e, &s, &req, &mut frame);
                 s.last = Some(req);
@@ -253,12 +270,30 @@ mod tests {
 
     #[test]
     fn request_round_trip() {
-        let raw = b"1\0a\0alias g=git\x001\0q\x007\x004\0/tmp\x0080\x0024\x001\0g st\0";
+        let raw = b"1\0a\0alias g=git\x001\0p\0/bin\x001\0q\x007\x004\0/tmp\x0080\x0024\x001\0g st\0";
         let mut r = std::io::Cursor::new(&raw[..]);
         let mut b = Vec::new();
-        assert_eq!(parse_request(&mut r, &mut b), Some(Err("alias g=git".into())));
-        let q = parse_request(&mut r, &mut b).unwrap().unwrap();
+        assert_eq!(parse_request(&mut r, &mut b), Some(Msg::Aliases("alias g=git".into())));
+        assert_eq!(parse_request(&mut r, &mut b), Some(Msg::Path("/bin".into())));
+        let Some(Msg::Query(q)) = parse_request(&mut r, &mut b) else { panic!() };
         assert_eq!((q.seq, q.cursor, q.pwd.as_str(), q.sel, q.buffer.as_str()), (7, 4, "/tmp", 1, "g st"));
         assert!(parse_request(&mut r, &mut b).is_none());
+    }
+
+    #[test]
+    fn a_file_name_cannot_forge_a_frame() {
+        let d = std::env::temp_dir().join(format!("hk-forge-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a\x1e1\x1f1\x1fr\x1fx"), "").unwrap();
+        let e = Engine { ix: Index::empty(), cfg: Config::default() };
+        for buffer in ["cat > a", "cat > \"a", "cat > 'a"] {
+            let r = Request { seq: 1, cursor: buffer.len(), pwd: d.to_string_lossy().into(), cols: 80, lines: 24, sel: 0, buffer: buffer.into() };
+            let mut out = Vec::new();
+            respond(&e, &Shared::default(), &r, &mut out);
+            let n = |b: u8| out.iter().filter(|x| **x == b).count();
+            assert_eq!((n(0x1e), n(0x1f)), (1, 8), "{buffer}");
+            assert!(out.starts_with(b"1\x1f1\x1fr\x1f1\x1f"), "one candidate: {buffer}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

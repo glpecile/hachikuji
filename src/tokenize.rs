@@ -14,6 +14,8 @@ pub struct Line {
     pub quote: Option<char>,
     /// The word being typed is the target of a redirection (`> file`).
     pub redirect: bool,
+    /// The word being typed holds a finished `$(...)` or `...`: its value is not known.
+    pub opaque: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -33,13 +35,15 @@ struct Seg {
     /// The next word is a redirection target.
     redir_next: bool,
     redir_cur: bool,
+    /// The word holds a finished command substitution.
+    opaque: bool,
     /// The quote state of the outer segment, restored on close.
     outer_quote: Q,
 }
 
 impl Seg {
     fn new(close: u8, outer_quote: Q) -> Seg {
-        Seg { words: vec![], word: None, quote: Q::None, close, redir_next: false, redir_cur: false, outer_quote }
+        Seg { words: vec![], word: None, quote: Q::None, close, redir_next: false, redir_cur: false, opaque: false, outer_quote }
     }
     fn start(&mut self, at: usize) -> &mut String {
         if self.word.is_none() {
@@ -48,12 +52,18 @@ impl Seg {
         &mut self.word.get_or_insert_with(|| (at, String::new())).1
     }
     fn end_word(&mut self) {
+        self.opaque = false;
         if let Some((_, w)) = self.word.take() {
             if !self.redir_cur {
                 self.words.push(w);
             }
             self.redir_cur = false;
         }
+    }
+    /// Back in this segment after an inner one closed.
+    fn resume(&mut self, quote: Q) {
+        self.quote = quote;
+        self.opaque = self.word.is_some();
     }
     fn new_command(&mut self) {
         self.end_word();
@@ -124,11 +134,17 @@ pub fn parse(buf: &str, cursor: usize) -> Line {
                 b' ' | b'\t' => top.end_word(),
                 b'\n' | b';' => top.new_command(),
                 b'&' => {
-                    if top.redir_cur || matches!(top.word.as_ref().map(|w| w.1.as_str()), Some(">" | "<")) {
-                        top.start(i).push('&'); // >&2 is a redirection, not a separator
+                    if next == Some(b'>') {
+                        // &>file, &>>file: both outputs go to the file.
+                        i += 1;
+                        while matches!(b.get(i + 1), Some(b'>' | b'|' | b'!')) {
+                            i += 1;
+                        }
+                        top.end_word();
+                        top.redir_next = true;
                     } else {
                         top.new_command();
-                        if matches!(next, Some(b'&' | b'|' | b'>')) {
+                        if matches!(next, Some(b'&' | b'|')) {
                             i += 1;
                         }
                     }
@@ -186,12 +202,12 @@ pub fn parse(buf: &str, cursor: usize) -> Line {
                 b')' if top.close == b')' && depth > 1 => {
                     let q = top.outer_quote;
                     st.pop();
-                    st.last_mut().unwrap().quote = q;
+                    st.last_mut().unwrap().resume(q);
                 }
                 b'`' if top.close == b'`' && depth > 1 => {
                     let q = top.outer_quote;
                     st.pop();
-                    st.last_mut().unwrap().quote = q;
+                    st.last_mut().unwrap().resume(q);
                 }
                 b'`' => {
                     top.start(i);
@@ -216,15 +232,17 @@ pub fn parse(buf: &str, cursor: usize) -> Line {
         Q::Double => Some('"'),
     };
     let redirect = if top.word.is_some() { top.redir_cur } else { top.redir_next };
+    let opaque = top.opaque;
     let (cur_start, cur) = top.word.take().unwrap_or((cursor, String::new()));
-    Line { words: top.words, cur, cur_start, quote, redirect }
+    Line { words: top.words, cur, cur_start, quote, redirect, opaque }
 }
 
-/// Expands an alias in the first word, as zsh does (up to 5 levels, no self loops).
+/// Expands an alias in the command word (after any FOO=bar), as zsh does (up to 5 levels, no self loops).
 pub fn expand_aliases(line: &mut Line, aliases: &[(String, String)]) {
     let mut seen: Vec<String> = Vec::new();
     for _ in 0..5 {
-        let Some(first) = line.words.first() else { return };
+        let at = line.words.iter().take_while(|w| is_assignment(w)).count();
+        let Some(first) = line.words.get(at) else { return };
         if seen.contains(first) {
             return;
         }
@@ -235,8 +253,15 @@ pub fn expand_aliases(line: &mut Line, aliases: &[(String, String)]) {
         if !v.cur.is_empty() {
             words.push(v.cur);
         }
-        line.words.splice(0..1, words);
+        line.words.splice(at..at + 1, words);
     }
+}
+
+/// Words like FOO=bar before the command are environment assignments.
+pub fn is_assignment(w: &str) -> bool {
+    w.split_once('=').is_some_and(|(k, _)| {
+        !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !k.as_bytes()[0].is_ascii_digit()
+    })
 }
 
 /// Parses `alias -L` output: lines like `alias gs='git status'`. Global and suffix aliases are skipped.
@@ -273,6 +298,35 @@ mod tests {
         assert_eq!((l.cur.as_str(), l.cur_start), ("ma", 13));
         let l = p("git ");
         assert_eq!((w(&l), l.cur.as_str(), l.cur_start), (vec!["git"], "", 4));
+    }
+
+    #[test]
+    fn both_outputs_and_separators() {
+        for s in ["make &> bu", "make &>bu", "make &>> bu"] {
+            let l = p(s);
+            assert_eq!((w(&l), l.cur.as_str(), l.redirect), (vec!["make"], "bu", true), "{s}");
+        }
+        assert_eq!(w(&p("git status &> log -")), ["git", "status"]);
+        for s in ["make >/dev/null&& git ch", "make 2>&1 && git ch", "make >&2 & git ch"] {
+            assert_eq!(w(&p(s)), ["git"], "{s}");
+        }
+    }
+
+    #[test]
+    fn substitutions_make_a_word_opaque() {
+        for s in ["git add $(pwd)/us", "git add `pwd`/us", "git add \"$(pwd)/us"] {
+            assert!(p(s).opaque, "{s}");
+        }
+        for s in ["git add $(pwd)/us x", "git add $(git ch", "(cd x) ; git ch"] {
+            assert!(!p(s).opaque, "{s}");
+        }
+    }
+
+    #[test]
+    fn alias_after_an_assignment() {
+        let mut l = p("FOO=1 gco ");
+        expand_aliases(&mut l, &[("gco".into(), "git checkout".into())]);
+        assert_eq!(w(&l), ["FOO=1", "git", "checkout"]);
     }
 
     #[test]

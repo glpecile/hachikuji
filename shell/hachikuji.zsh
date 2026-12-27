@@ -10,7 +10,7 @@ zmodload zsh/datetime 2>/dev/null || return 0
 autoload -Uz add-zle-hook-widget add-zsh-hook
 
 typeset -g _hk_bin=${HACHIKUJI_BIN:-$commands[hachikuji]} _hk_src=${${(%):-%x}:A}
-typeset -g _hk_key= _hk_popup= _hk_text= _hk_insert= _hk_rbuf= _hk_main=emacs
+typeset -g _hk_key= _hk_popup= _hk_text= _hk_insert= _hk_rbuf= _hk_main=emacs _hk_path=
 typeset -gi _hk_open=0 _hk_sel=0 _hk_moved=0 _hk_count=0 _hk_replace=0 _hk_dismissed=0
 # open = "tab" in config.toml: the popup opens on Tab only, then follows typing until it closes.
 typeset -gi _hk_tab=0 _hk_armed=0
@@ -43,7 +43,7 @@ _hk_start() {
     sysopen -r -w -o cloexec -u _hk_rfd $dir/r 2>/dev/null || { _hk_stop; command rm -rf -- $dir; return 1 }
   # &! disowns it: no job entry, own process group. The helper then calls setsid().
   $_hk_bin serve $dir </dev/null >/dev/null 2>&1 {_hk_wfd}>&- {_hk_rfd}>&- &!
-  _hk_pid=$!
+  _hk_pid=$! _hk_path=$PATH
   zle -F -w $_hk_rfd hachikuji-recv
   local -a al
   for k in ${(k)aliases}; do al+=( "alias ${(q)k}=${(q)aliases[$k]}" ); done
@@ -81,6 +81,7 @@ _hk_request() {
   emulate -L zsh
   if (( _hk_wfd < 0 )); then _hk_start || return; fi
   if (( _hk_inflight )); then _hk_pending=1; return; fi
+  [[ $PATH == "$_hk_path" ]] || { _hk_path=$PATH; _hk_send $'1\0p\0'"$PATH"$'\0' || return }
   local -i bytes
   () { local LC_ALL=C; bytes=${#1} } "$LBUFFER"  # CURSOR counts characters, the helper wants bytes
   _hk_pending=0 _hk_inflight=$(( ++_hk_seq )) _hk_sent=$EPOCHREALTIME
@@ -109,6 +110,8 @@ _hk_frame() {
   emulate -L zsh
   local -a f=( "${(@ps:\x1f:)1}" )
   [[ $f[1] == 1 ]] || { _hk_stop; return }  # another protocol version
+  # Only digits may reach the arithmetic below.
+  [[ $f[2]$f[4]${f[5]:-0}${f[6]:-0} == <-> ]] || { _hk_stop; return }
   [[ $f[3] == h ]] && { _hk_pid=$f[4]; return }
   (( f[2] == _hk_inflight )) && _hk_inflight=0
   # The buffer changed since: ask again and drop this one.
@@ -130,6 +133,9 @@ _hk_sync() {
 
 # --- drawing -------------------------------------------------------------------------------
 
+# Closes the popup and drops the responses that are still on their way.
+_hk_close() { _hk_open=0 _hk_pending=0; (( ++_hk_seq )) }
+
 # Puts the popup after the ghost text of zsh-autosuggestions (if any), or removes it.
 _hk_draw() {
   emulate -L zsh
@@ -150,7 +156,9 @@ _hk_draw() {
 
 _hk_pre_redraw() {
   emulate -L zsh
-  # No response in 1 s: the helper hangs. Kill it; no popup.
+  # No response in 1 s: the helper hangs. Kill it; no popup. Reads first: after a
+  # long command the response can be in the FIFO already.
+  (( _hk_inflight && EPOCHREALTIME - _hk_sent > 1 )) && _hk_read 0
   (( _hk_inflight && EPOCHREALTIME - _hk_sent > 1 )) && _hk_stop
   local key="$CURSOR:$KEYMAP:$BUFFER"
   if [[ $key != "$_hk_key" ]]; then
@@ -160,14 +168,14 @@ _hk_pre_redraw() {
       (( ! _hk_tab || _hk_armed )); then
       _hk_request
     else
-      _hk_open=0
+      _hk_close
       [[ -z $BUFFER ]] && _hk_armed=0
     fi
   fi
   _hk_draw
 }
 
-_hk_finish() { emulate -L zsh; _hk_open=0 _hk_armed=0 _hk_key=; _hk_draw }
+_hk_finish() { emulate -L zsh; _hk_close; _hk_armed=0 _hk_key=; _hk_draw }
 
 _hk_accept() {
   emulate -L zsh
@@ -177,6 +185,9 @@ _hk_accept() {
   # \x01 marks where the cursor goes: `-m '\x01'` puts it between the quotes.
   local ins=$_hk_insert post=
   [[ $ins == *$'\x01'* ]] && post=${ins#*$'\x01'} ins=${ins%%$'\x01'*}
+  # The cursor is inside the word (`ma|in`) and the item ends with the rest: replace the rest too.
+  local tail=${RBUFFER%%[[:space:]]*}
+  [[ -n $tail && ${ins% } == *"$tail" ]] && (( _hk_replace )) && RBUFFER=${RBUFFER[$#tail+1,-1]}
   LBUFFER=${LBUFFER[1,-$(( _hk_replace + 1 ))]}$ins
   RBUFFER=$post$RBUFFER
   # The ghost text was for the old buffer. pre-redraw asks for the next token at once.
@@ -192,7 +203,7 @@ _hk_accept() {
 hachikuji-key() {
   local REPLY=
   _hk_key_press || return 0
-  zle $REPLY
+  zle $REPLY -w  # -w: the widget sees its own name in $WIDGET
   _hk_key_after $REPLY
 }
 
@@ -240,13 +251,13 @@ _hk_key_after() {
 
 # Widgets that zsh-autosuggestions uses to accept the ghost text (BUFFER+=POSTDISPLAY), and its
 # own accept and execute widgets. Remove the popup first, so it never gets into the buffer.
-hachikuji-pass() { _hk_open=0; _hk_draw; zle ${WIDGET##*hachikuji-pass-} }
+hachikuji-pass() { _hk_open=0; _hk_draw; zle ${WIDGET##*hachikuji-pass-} -w }
 
 # In async mode (the default), autosuggest-suggest sets POSTDISPLAY from a zle -F handler and
 # calls zle -R, which does not run line-pre-redraw. Put the popup back after it.
 hachikuji-suggest() { zle hachikuji-orig-suggest -- "$@"; emulate -L zsh; _hk_draw; zle -R }
 
-hachikuji-INT()   { emulate -L zsh; _hk_open=0 _hk_armed=0 _hk_key=; _hk_draw; zle -R }
+hachikuji-INT()   { emulate -L zsh; _hk_close; _hk_armed=0 _hk_key=; _hk_draw; zle -R }
 hachikuji-WINCH() { emulate -L zsh; _hk_request; _hk_draw; zle -R }
 
 _hk_on_signal() {
@@ -283,7 +294,11 @@ _hk_setup() {
     bindkey -M $km >| $f 2>/dev/null || return
     for line in ${(f)"$(<$f)"}; do
       k=${(Q)${line% *}} w=${line##* }
-      if (( $+_hk_role[$k] )); then
+      # A macro (bindkey -s) is listed as "key" "text". Leave its key alone.
+      if [[ $line == *\" ]]; then
+        k=${(Q)${line%% \"*}}
+        (( $+_hk_role[$k] )) && _hk_prev[$km:$k]=
+      elif (( $+_hk_role[$k] )); then
         [[ $w == hachikuji-key ]] || _hk_prev[$km:$k]=$w
         bindkey -M $km $k hachikuji-key
       elif (( $pass[(Ie)$w] )); then

@@ -62,8 +62,14 @@ fn init() {
     let file = shipped.into_iter().find(|p| p.is_file()).unwrap_or_else(|| {
         let p = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache/hachikuji/hachikuji.zsh");
         if std::fs::read_to_string(&p).ok().as_deref() != Some(ZSH) {
-            let _ = std::fs::create_dir_all(p.parent().unwrap());
-            let _ = std::fs::write(&p, ZSH);
+            // Write a new file, then rename it into place.
+            let tmp = p.with_extension(format!("zsh.{}", std::process::id()));
+            let done = std::fs::create_dir_all(p.parent().unwrap()).and_then(|_| std::fs::write(&tmp, ZSH)).and_then(|_| std::fs::rename(&tmp, &p));
+            if let Err(e) = done {
+                let _ = std::fs::remove_file(&tmp);
+                eprintln!("hachikuji: cannot write {}: {e}", p.display());
+                exit(1);
+            }
         }
         p
     });
@@ -219,7 +225,7 @@ fn bench(file: &str) {
         let raw = format!("1\0q\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0", r.seq, r.cursor, r.pwd, r.cols, r.lines, r.sel, r.buffer);
         let t = std::time::Instant::now();
         let mut rd = std::io::Cursor::new(raw.as_bytes());
-        let Some(Ok(req)) = serve::parse_request(&mut rd, &mut buf) else { continue };
+        let Some(serve::Msg::Query(req)) = serve::parse_request(&mut rd, &mut buf) else { continue };
         serve::respond(&e, &s, &req, &mut out);
         sink.write_all(&out).unwrap();
         times.push(t.elapsed().as_secs_f64() * 1e3);
