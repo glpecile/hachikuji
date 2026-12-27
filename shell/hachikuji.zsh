@@ -10,7 +10,7 @@ zmodload zsh/datetime 2>/dev/null || return 0
 autoload -Uz add-zle-hook-widget add-zsh-hook
 
 typeset -g _hk_bin=${HACHIKUJI_BIN:-$commands[hachikuji]} _hk_src=${${(%):-%x}:A}
-typeset -g _hk_key= _hk_popup= _hk_text= _hk_insert= _hk_rbuf= _hk_main=emacs
+typeset -g _hk_key= _hk_popup= _hk_text= _hk_insert= _hk_rbuf= _hk_main=emacs _hk_path=
 typeset -gi _hk_open=0 _hk_sel=0 _hk_moved=0 _hk_count=0 _hk_replace=0 _hk_dismissed=0
 # open = "tab" in config.toml: the popup opens on Tab only, then follows typing until it closes.
 typeset -gi _hk_tab=0 _hk_armed=0
@@ -43,7 +43,7 @@ _hk_start() {
     sysopen -r -w -o cloexec -u _hk_rfd $dir/r 2>/dev/null || { _hk_stop; command rm -rf -- $dir; return 1 }
   # &! disowns it: no job entry, own process group. The helper then calls setsid().
   $_hk_bin serve $dir </dev/null >/dev/null 2>&1 {_hk_wfd}>&- {_hk_rfd}>&- &!
-  _hk_pid=$!
+  _hk_pid=$! _hk_path=$PATH
   zle -F -w $_hk_rfd hachikuji-recv
   local -a al
   for k in ${(k)aliases}; do al+=( "alias ${(q)k}=${(q)aliases[$k]}" ); done
@@ -81,6 +81,7 @@ _hk_request() {
   emulate -L zsh
   if (( _hk_wfd < 0 )); then _hk_start || return; fi
   if (( _hk_inflight )); then _hk_pending=1; return; fi
+  [[ $PATH == "$_hk_path" ]] || { _hk_path=$PATH; _hk_send $'1\0p\0'"$PATH"$'\0' || return }
   local -i bytes
   () { local LC_ALL=C; bytes=${#1} } "$LBUFFER"  # CURSOR counts characters, the helper wants bytes
   _hk_pending=0 _hk_inflight=$(( ++_hk_seq )) _hk_sent=$EPOCHREALTIME

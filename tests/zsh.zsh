@@ -372,6 +372,17 @@ T send-keys C-u 'cat > a'
 sleep 0.5
 [[ ! -e $evil/PWNED ]] && kill -0 $(helper) 2>/dev/null; check 'a crafted file name runs no command' $?
 
+# 36. a folder added to PATH gives its commands
+mkdir -p $work/newbin; print '#!/bin/sh' > $work/newbin/zqtool; chmod +x $work/newbin/zqtool
+start
+T send-keys 'git '
+waitfor "$top*status"
+T send-keys C-u "path+=($work/newbin)" Enter
+sleep 0.3
+T send-keys 'zqt'
+waitfor "$top*zqtool"
+has "$top*zqtool"; check 'commands of a new PATH folder are listed' $?
+
 T kill-server 2>/dev/null || true
 print -r -- "$fails failed"
 (( fails == 0 ))

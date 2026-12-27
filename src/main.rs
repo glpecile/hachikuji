@@ -219,7 +219,7 @@ fn bench(file: &str) {
         let raw = format!("1\0q\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0", r.seq, r.cursor, r.pwd, r.cols, r.lines, r.sel, r.buffer);
         let t = std::time::Instant::now();
         let mut rd = std::io::Cursor::new(raw.as_bytes());
-        let Some(Ok(req)) = serve::parse_request(&mut rd, &mut buf) else { continue };
+        let Some(serve::Msg::Query(req)) = serve::parse_request(&mut rd, &mut buf) else { continue };
         serve::respond(&e, &s, &req, &mut out);
         sink.write_all(&out).unwrap();
         times.push(t.elapsed().as_secs_f64() * 1e3);
