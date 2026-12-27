@@ -109,6 +109,8 @@ _hk_frame() {
   emulate -L zsh
   local -a f=( "${(@ps:\x1f:)1}" )
   [[ $f[1] == 1 ]] || { _hk_stop; return }  # another protocol version
+  # Only digits may reach the arithmetic below.
+  [[ $f[2]$f[4]${f[5]:-0}${f[6]:-0} == <-> ]] || { _hk_stop; return }
   [[ $f[3] == h ]] && { _hk_pid=$f[4]; return }
   (( f[2] == _hk_inflight )) && _hk_inflight=0
   # The buffer changed since: ask again and drop this one.

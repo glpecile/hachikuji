@@ -362,6 +362,16 @@ sleep 0.5
 ! has 'ccheckout' && has '❯ git che'; check 'Tab with no fresh response inserts nothing' $?
 kill -CONT $hp 2>/dev/null
 
+# 30. a file name with the separators of the protocol runs nothing
+evil=$work/evil; rm -rf $evil; mkdir -p $evil
+: > $evil/$'a\x1e1\x1fpath[$(touch PWNED)]\x1fr\x1f1\x1f0\x1f0\x1fx\x1fx\x1f\x1e'
+start 90 24 "cd $evil"
+T send-keys "cat > 'a"
+sleep 0.5
+T send-keys C-u 'cat > a'
+sleep 0.5
+[[ ! -e $evil/PWNED ]] && kill -0 $(helper) 2>/dev/null; check 'a crafted file name runs no command' $?
+
 T kill-server 2>/dev/null || true
 print -r -- "$fails failed"
 (( fails == 0 ))

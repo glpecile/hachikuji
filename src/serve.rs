@@ -58,7 +58,8 @@ pub fn respond(e: &Engine, s: &Shared, r: &Request, out: &mut Vec<u8>) -> Vec<ge
     let popup = render::render(&res.cands, r.sel, r.cols, r.lines, &e.cfg);
     out.clear();
     let mut f = |x: &str| {
-        out.extend_from_slice(x.as_bytes());
+        // Without the protocol separators that a file name can hold.
+        out.extend(x.bytes().filter(|b| !matches!(b, 0x1e | 0x1f)));
         out.push(0x1f);
     };
     f(VERSION);
@@ -260,5 +261,22 @@ mod tests {
         let q = parse_request(&mut r, &mut b).unwrap().unwrap();
         assert_eq!((q.seq, q.cursor, q.pwd.as_str(), q.sel, q.buffer.as_str()), (7, 4, "/tmp", 1, "g st"));
         assert!(parse_request(&mut r, &mut b).is_none());
+    }
+
+    #[test]
+    fn a_file_name_cannot_forge_a_frame() {
+        let d = std::env::temp_dir().join(format!("hk-forge-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a\x1e1\x1f1\x1fr\x1fx"), "").unwrap();
+        let e = Engine { ix: Index::empty(), cfg: Config::default() };
+        for buffer in ["cat > a", "cat > \"a", "cat > 'a"] {
+            let r = Request { seq: 1, cursor: buffer.len(), pwd: d.to_string_lossy().into(), cols: 80, lines: 24, sel: 0, buffer: buffer.into() };
+            let mut out = Vec::new();
+            respond(&e, &Shared::default(), &r, &mut out);
+            let n = |b: u8| out.iter().filter(|x| **x == b).count();
+            assert_eq!((n(0x1e), n(0x1f)), (1, 8), "{buffer}");
+            assert!(out.starts_with(b"1\x1f1\x1fr\x1f1\x1f"), "one candidate: {buffer}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }
