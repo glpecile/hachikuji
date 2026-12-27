@@ -2,9 +2,9 @@
 
 use crate::generate::{self, Cache, Hit};
 use crate::index::{builtin, flag, kind, Index, Node};
-use crate::tokenize::Line;
+use crate::tokenize::{is_assignment, Line};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Cmd,
     Sub,
@@ -50,13 +50,17 @@ pub fn score(name: &str, pat: &str) -> Option<u8> {
 struct Walk<'a> {
     ix: &'a Index,
     cur: &'a str,
-    pwd: &'a str,
+    /// The folder the command works in: the shell's, or the one of `git -C`.
+    pwd: String,
     cache: &'a Cache,
     out: Out,
 }
 
 pub fn complete(ix: &Index, line: &Line, pwd: &str, cache: &Cache, aliases: &[(String, String)]) -> Out {
-    let mut w = Walk { ix, cur: &line.cur, pwd, cache, out: Out::default() };
+    if line.opaque {
+        return Out::default();
+    }
+    let mut w = Walk { ix, cur: &line.cur, pwd: pwd.to_string(), cache, out: Out::default() };
     if line.redirect {
         w.paths(false, &[]);
     } else {
@@ -64,7 +68,8 @@ pub fn complete(ix: &Index, line: &Line, pwd: &str, cache: &Cache, aliases: &[(S
     }
     let mut c = w.out.cands;
     c.sort_by(|a, b| a.score.cmp(&b.score).then(b.priority.cmp(&a.priority)).then_with(|| a.name.cmp(&b.name)));
-    c.dedup_by(|a, b| a.name == b.name && a.kind == b.kind);
+    let mut seen = std::collections::HashSet::new();
+    c.retain(|x| seen.insert((x.name.clone(), x.kind)));
     // Subsequence matches only when nothing starts with the typed text: "che" lists checkout and
     // cherry-pick, not archive.
     if c.first().is_some_and(|x| x.score < 2) {
@@ -72,13 +77,6 @@ pub fn complete(ix: &Index, line: &Line, pwd: &str, cache: &Cache, aliases: &[(S
     }
     w.out.cands = c;
     w.out
-}
-
-/// Words like FOO=bar before the command are environment assignments.
-fn is_assignment(w: &str) -> bool {
-    w.split_once('=').is_some_and(|(k, _)| {
-        !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !k.as_bytes()[0].is_ascii_digit()
-    })
 }
 
 impl<'a> Walk<'a> {
@@ -116,8 +114,8 @@ impl<'a> Walk<'a> {
             if i == words.len() {
                 return self.commands(aliases);
             }
-            let name = words[i].rsplit('/').next().unwrap_or("");
-            let Some(root) = self.ix.root(name) else { return };
+            let command = words[i].rsplit('/').next().unwrap_or("");
+            let Some(root) = self.ix.root(command) else { return };
             i += 1;
             let mut node = self.load(self.ix.node(root));
             let mut persist: Vec<u32> = Vec::new(); // persistent options of the parent commands
@@ -125,6 +123,7 @@ impl<'a> Walk<'a> {
             let mut argi = 0usize;
             let mut pending: Vec<u32> = Vec::new(); // args of the last option, still to fill
             let mut opts_done = false;
+            let mut chdir = false; // the next word is the folder of `git -C`
             // Parser directives of the command and its parents.
             let mut dirs = node.flags & (flag::POSIX_NC | flag::OPTS_FIRST);
             while i < words.len() {
@@ -133,6 +132,9 @@ impl<'a> Walk<'a> {
                 if let Some(&a) = pending.first() {
                     if !self.ix.node(a).has(flag::VARIADIC) {
                         pending.remove(0);
+                        if std::mem::take(&mut chdir) {
+                            self.pwd = self.folder(wd);
+                        }
                         continue;
                     }
                     if !wd.starts_with('-') || opts_done {
@@ -153,7 +155,8 @@ impl<'a> Walk<'a> {
                         used.push(o);
                         let on = self.ix.node(o);
                         if !has_val {
-                            pending = self.ix.children(&on).filter(|(_, c)| c.kind == kind::ARG).map(|(id, _)| id).collect();
+                            chdir = wd == "-C" && matches!(command, "git" | "make");
+                            pending = self.opt_args(&on);
                             if !on.has(flag::REQ_ARG) {
                                 // Optional args: keep them only if the next word does not look like an option.
                                 if words.get(i).is_some_and(|n| n.starts_with('-')) {
@@ -163,9 +166,16 @@ impl<'a> Walk<'a> {
                         }
                     } else if !wd.starts_with("--") && dirs & flag::POSIX_NC == 0 {
                         // Combined short flags: -abc is -a -b -c.
-                        for ch in wd[1..].chars() {
-                            if let Some(o) = self.find_opt(&node, &persist, &format!("-{ch}")) {
-                                used.push(o);
+                        for (at, ch) in wd.char_indices().skip(1) {
+                            let Some(o) = self.find_opt(&node, &persist, &format!("-{ch}")) else { continue };
+                            used.push(o);
+                            let on = self.ix.node(o);
+                            if on.has(flag::REQ_ARG) {
+                                // The rest of the word is the value, or the next word is: `-am msg`.
+                                if at + ch.len_utf8() == wd.len() {
+                                    pending = self.opt_args(&on);
+                                }
+                                break;
                             }
                         }
                     }
@@ -207,6 +217,19 @@ impl<'a> Walk<'a> {
             let args: Vec<Node> = self.ix.children(&node).filter(|c| c.1.kind == kind::ARG).map(|c| c.1).collect();
             let cur_arg = args.get(argi).or(args.last().filter(|l| l.has(flag::VARIADIC))).copied();
             if self.cur.starts_with('-') && !opts_done {
+                // `--color=al`: complete the value, and keep the option in front of it.
+                if let Some((opt, val)) = self.cur.split_once('=') {
+                    if let Some(o) = self.find_opt(&node, &persist, opt) {
+                        let (whole, start) = (std::mem::replace(&mut self.cur, val), self.out.cands.len());
+                        if let Some(&a) = self.opt_args(&self.ix.node(o)).first() {
+                            self.arg(&self.ix.node(a));
+                        }
+                        for c in &mut self.out.cands[start..] {
+                            c.body.insert_str(0, &whole[..=opt.len()]);
+                        }
+                        return;
+                    }
+                }
                 self.options(&node, &persist, &used);
                 return;
             }
@@ -246,6 +269,21 @@ impl<'a> Walk<'a> {
             }
         }
         n
+    }
+
+    fn opt_args(&self, o: &Node) -> Vec<u32> {
+        self.ix.children(o).filter(|(_, c)| c.kind == kind::ARG).map(|(id, _)| id).collect()
+    }
+
+    /// The path of `dir` as the shell sees it from the working folder.
+    fn folder(&self, dir: &str) -> String {
+        if let Some(rest) = dir.strip_prefix("~/") {
+            format!("{}/{rest}", std::env::var("HOME").unwrap_or_default())
+        } else if dir.starts_with('/') {
+            dir.to_string()
+        } else {
+            format!("{}/{dir}", self.pwd)
+        }
     }
 
     fn find_opt(&self, node: &Node, persist: &[u32], name: &str) -> Option<u32> {
@@ -317,7 +355,7 @@ impl<'a> Walk<'a> {
                     0 => generate::Kind::Argv(self.ix.names(&c).map(String::from).collect()),
                     b => generate::Kind::Builtin(b),
                 };
-                let req = generate::Req::new(gk, self.ix.str(c.extra), self.pwd);
+                let req = generate::Req::new(gk, self.ix.str(c.extra), &self.pwd);
                 let items = match self.cache.get(&req.key) {
                     Hit::Fresh(v) => v,
                     Hit::Stale(v) => {
@@ -389,14 +427,7 @@ impl<'a> Walk<'a> {
             Some(p) => (&cur[..=p], &cur[p + 1..]),
             None => ("", cur.as_str()),
         };
-        let home = std::env::var("HOME").unwrap_or_default();
-        let path = if let Some(rest) = dir.strip_prefix("~/") {
-            format!("{home}/{rest}")
-        } else if dir.starts_with('/') {
-            dir.to_string()
-        } else {
-            format!("{}/{dir}", self.pwd)
-        };
+        let path = self.folder(dir);
         let Ok(rd) = std::fs::read_dir(if path.is_empty() { "/" } else { &path }) else { return };
         let saved = std::mem::replace(&mut self.cur, "");
         let start = self.out.cands.len();
@@ -517,6 +548,7 @@ mod tests {
             ("py", r#"{"name":"py","args":{"generators":{"template":"filepaths","extensions":["py"],"equals":["Pipfile"]}}}"#),
             ("ch", r#"{"name":"ch","parserDirectives":{"optionsMustPrecedeArguments":true},"options":[{"name":"-R"}],"args":{"name":"f","isVariadic":true}}"#),
             ("find", r#"{"name":"find","parserDirectives":{"flagsArePosixNoncompliant":true},"options":[{"name":"-n"},{"name":"-name","args":{"name":"p"}}]}"#),
+            ("col", r#"{"name":"col","options":[{"name":"--color","requiresSeparator":true,"args":{"name":"when","suggestions":["always","never"]}},{"name":"--file","args":{"name":"f","template":"filepaths"}},{"name":"-a"},{"name":"-m","args":{"name":"msg","suggestions":["wip"]}}],"args":{"name":"x","suggestions":["plain"]}}"#),
             ("tar", r#"{"name":"tar","options":[{"name":"-x"},{"name":"-X"},{"name":"--index-file"}]}"#),
         ];
         for (name, j) in more {
@@ -544,6 +576,47 @@ mod tests {
         let n = names(&ix, "git co");
         assert_eq!(&n[..2], ["commit", "checkout"]); // "co" is an alias of checkout: after the name match
         assert!(n.iter().skip(2).all(|x| !x.starts_with("co"))); // the rest are fuzzy matches
+    }
+
+    #[test]
+    fn option_values() {
+        let ix = index();
+        assert_eq!(names(&ix, "col --color="), ["always", "never"]);
+        assert_eq!(names(&ix, "col --color=al"), ["always"]);
+        let line = tokenize::parse("col --color=al", 14);
+        let c = &complete(&ix, &line, "/", &generate::Cache::default(), &[]).cands[0];
+        assert_eq!(insert_text(c, None), "--color=always ");
+        assert!(names(&ix, "col --file=/us").contains(&"usr/".to_string()));
+        // Combined short flags: the last one takes the next word, `-mx` has its value already.
+        assert_eq!(names(&ix, "col -am "), ["wip"]);
+        assert_eq!(names(&ix, "col -amx "), ["plain"]);
+        assert!(names(&ix, "col $(pwd)/us").is_empty());
+    }
+
+    #[test]
+    fn git_c_changes_the_folder() {
+        let ix = index();
+        let d = std::env::temp_dir().join(format!("hk-c-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::write(d.join("sub/only-here.txt"), "").unwrap();
+        for (buf, pwd) in [(format!("git -C {}/sub add on", d.display()), "/".to_string()), ("git -C sub add on".into(), d.to_string_lossy().into_owned())] {
+            let out = complete(&ix, &tokenize::parse(&buf, buf.len()), &pwd, &generate::Cache::default(), &[]);
+            assert!(out.cands.iter().any(|c| c.name == "only-here.txt"), "{buf}");
+            assert!(out.missing.iter().all(|r| r.pwd.ends_with("/sub")), "{buf}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_command_is_listed_once() {
+        let ix = index();
+        let mut cache = generate::Cache::default();
+        let line = tokenize::parse("gi", 2);
+        for g in complete(&ix, &line, "/", &cache, &[]).missing {
+            cache.put(g.key, Some(vec!["git".into(), "gixx".into()]));
+        }
+        let n: Vec<String> = complete(&ix, &line, "/", &cache, &[]).cands.into_iter().map(|c| c.name).collect();
+        assert_eq!(n, ["git", "gixx"]);
     }
 
     #[test]
