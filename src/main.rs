@@ -62,8 +62,14 @@ fn init() {
     let file = shipped.into_iter().find(|p| p.is_file()).unwrap_or_else(|| {
         let p = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache/hachikuji/hachikuji.zsh");
         if std::fs::read_to_string(&p).ok().as_deref() != Some(ZSH) {
-            let _ = std::fs::create_dir_all(p.parent().unwrap());
-            let _ = std::fs::write(&p, ZSH);
+            // Write a new file, then rename it into place.
+            let tmp = p.with_extension(format!("zsh.{}", std::process::id()));
+            let done = std::fs::create_dir_all(p.parent().unwrap()).and_then(|_| std::fs::write(&tmp, ZSH)).and_then(|_| std::fs::rename(&tmp, &p));
+            if let Err(e) = done {
+                let _ = std::fs::remove_file(&tmp);
+                eprintln!("hachikuji: cannot write {}: {e}", p.display());
+                exit(1);
+            }
         }
         p
     });
